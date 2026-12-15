@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::{Datelike, Duration, NaiveDate};
-use polars::prelude::*;
+use polars_core::prelude::{DataType, NamedFrom, PlSmallStr, Series, SortMultipleOptions};
+use polars_io::prelude::{CsvReadOptions, IpcCompression, IpcWriter, SerReader, SerWriter};
 use reqwest::Client;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
