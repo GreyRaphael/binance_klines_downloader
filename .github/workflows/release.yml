@@ -45,6 +45,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
       - uses: taiki-e/upload-rust-binary-action@v1
         with:
           # 需要在 Cargo.toml 的 [package] 中定义的 bin 名字
