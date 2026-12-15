@@ -2,9 +2,10 @@ mod config;
 mod downloader;
 mod notify;
 
-use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{Datelike, Duration, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
@@ -30,8 +31,16 @@ impl std::fmt::Display for Frequency {
 }
 
 #[derive(Parser)]
-#[command(name = "binance_klines_downloader", version, about = "Binance Futures kline downloader: https://github.com/GreyRaphael/binance_klines_downloader.git")]
+#[command(
+    name = "binance_klines_downloader",
+    version,
+    about = "Binance Futures kline downloader: https://github.com/GreyRaphael/binance_klines_downloader.git"
+)]
 struct Cli {
+    /// Path to configuration file (defaults to config.toml next to binary or in CWD)
+    #[arg(short = 'c', long, global = true)]
+    config: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -96,79 +105,119 @@ fn previous_month_utc() -> String {
     } else {
         (now.year(), now.month() - 1)
     };
-    format!("{}-{:02}", y, m)
+    format!("{y}-{m:02}")
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let config = AppConfig::load()?;
+async fn dump_all(config: &AppConfig, frequency: &str, date: &str) -> Result<()> {
+    for interval in &config.intervals {
+        downloader::dump(config, frequency, interval, date)
+            .await
+            .with_context(|| format!("Error downloading {interval}"))?;
+    }
+    Ok(())
+}
 
-    let notify_layer = NotifyLayer::new(&config.gotify_url, &config.gotify_token, &config.ntfy_url, &config.ntfy_token);
-    let notify_handles = notify_layer.handles();
-
-    let file_writer: Box<dyn Write + Send + 'static> = if config.log_dir.is_empty() {
-        Box::new(std::io::sink())
-    } else {
-        Box::new(tracing_appender::rolling::daily(&config.log_dir, "app.log"))
-    };
-    let (non_blocking, _file_guard) = tracing_appender::non_blocking(file_writer);
-
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,binance_klines_downloader=debug")))
-        .with(tracing_subscriber::fmt::layer())
-        .with(tracing_subscriber::fmt::layer().with_writer(non_blocking).with_ansi(false))
-        .with(notify_layer)
-        .init();
-
-    let cli = Cli::parse();
-
-    match cli.command {
+async fn run(config: &AppConfig, command: Commands) -> Result<()> {
+    match command {
         Commands::DailyScheduler => {
             let date = yesterday_utc();
-            tracing::debug!("DailyScheduler: downloading {}", date);
-            for interval in &config.intervals {
-                if let Err(e) = downloader::dump(&config, "daily", interval, &date).await {
-                    tracing::error!("Error downloading {}: {:#}", interval, e);
-                    std::process::exit(1);
-                }
-            }
+            tracing::debug!("DailyScheduler: downloading {date}");
+            dump_all(config, "daily", &date).await?;
             tracing::info!("DailyScheduler completed");
         }
         Commands::MonthlyScheduler => {
             let month = previous_month_utc();
-            tracing::debug!("MonthlyScheduler: downloading {}", month);
-            for interval in &config.intervals {
-                if let Err(e) = downloader::dump(&config, "monthly", interval, &month).await {
-                    tracing::error!("Error downloading {}: {:#}", interval, e);
-                    std::process::exit(1);
-                }
-            }
+            tracing::debug!("MonthlyScheduler: downloading {month}");
+            dump_all(config, "monthly", &month).await?;
             tracing::info!("MonthlyScheduler completed");
         }
         Commands::Download { frequency, date } => {
             let freq = frequency.to_string();
-            tracing::debug!("Manual download: frequency={}, date={}", freq, date);
-            for interval in &config.intervals {
-                if let Err(e) = downloader::dump(&config, &freq, interval, &date).await {
-                    tracing::error!("Error downloading {}: {:#}", interval, e);
-                    std::process::exit(1);
-                }
-            }
+            tracing::debug!("Manual download: frequency={freq}, date={date}");
+            dump_all(config, &freq, &date).await?;
             tracing::info!("Download completed");
         }
         Commands::Backfill { start, end } => {
-            tracing::debug!("Backfill: start={}, end={}", start, end);
+            tracing::debug!("Backfill: start={start}, end={end}");
             for interval in &config.intervals {
-                if let Err(e) = downloader::backfill(&config, interval, &start, &end).await {
-                    tracing::error!("Error backfilling {}: {:#}", interval, e);
-                    std::process::exit(1);
-                }
+                downloader::backfill(config, interval, &start, &end)
+                    .await
+                    .with_context(|| format!("Error backfilling {interval}"))?;
             }
             tracing::info!("Backfill completed");
         }
     }
-
-    NotifyLayer::flush(&notify_handles).await;
-
     Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+
+    let (config, config_warning) = match AppConfig::load(cli.config.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            eprintln!("Error loading config: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (file_layer, file_guard) = if config.log_dir.is_empty() {
+        (None, None)
+    } else {
+        let file_appender = tracing_appender::rolling::daily(&config.log_dir, "app.log");
+        let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
+        (
+            Some(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(non_blocking)
+                    .with_ansi(false),
+            ),
+            Some(guard),
+        )
+    };
+
+    let (notify_layer, notify_handle) = match NotifyLayer::try_new(
+        &config.gotify_url,
+        &config.gotify_token,
+        &config.ntfy_url,
+        &config.ntfy_token,
+    ) {
+        Ok(Some((layer, handle))) => (Some(layer), Some(handle)),
+        Ok(None) => (None, None),
+        Err(e) => {
+            eprintln!("Error initializing notification client: {e:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,binance_klines_downloader=debug"));
+
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(file_layer)
+        .with(notify_layer)
+        .init();
+
+    if let Some(warning) = config_warning {
+        tracing::warn!("{warning}");
+    }
+
+    let result = run(&config, cli.command).await;
+    if let Err(e) = &result {
+        tracing::error!("{e:#}");
+    }
+
+    if let Some(handle) = notify_handle {
+        handle.flush().await;
+    }
+    drop(file_guard);
+
+    if result.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
