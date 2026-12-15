@@ -63,8 +63,8 @@ cargo build --release
 
 支持 [Gotify](https://gotify.net/) 和 [Ntfy](https://ntfy.sh/) 推送通知。
 
-- 推送级别：`INFO` 及以上（包含 `INFO` / `WARN` / `ERROR`）
-- 任一服务的 URL 为空则自动跳过该服务
+- 推送策略：每次运行结束时发送一条汇总通知（全部成功为 `INFO`、包含 404 跳过为 `WARN`、执行失败为 `ERROR`），避免回填或重试时刷屏
+- 任一服务的 URL 为空则自动跳过该服务（Gotify 需同时配置 Token）
 
 ## Release
 

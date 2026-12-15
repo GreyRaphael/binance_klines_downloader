@@ -13,8 +13,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use config::AppConfig;
-use downloader::Frequency;
-use notify::NotifyLayer;
+use downloader::{DownloadStats, Frequency};
 
 #[derive(Parser)]
 #[command(
@@ -100,32 +99,31 @@ fn previous_month_utc() -> String {
     previous_month(now.year(), now.month())
 }
 
-async fn run(config: &AppConfig, command: Commands) -> Result<()> {
+async fn run(config: &AppConfig, command: Commands) -> Result<(String, DownloadStats)> {
     match command {
         Commands::DailyScheduler => {
             let date = yesterday_utc();
             tracing::debug!("DailyScheduler: downloading {date}");
-            downloader::dump(config, Frequency::Daily, &date).await?;
-            tracing::info!("DailyScheduler completed ({date})");
+            let stats = downloader::dump(config, Frequency::Daily, &date).await?;
+            Ok((format!("DailyScheduler ({date})"), stats))
         }
         Commands::MonthlyScheduler => {
             let month = previous_month_utc();
             tracing::debug!("MonthlyScheduler: downloading {month}");
-            downloader::dump(config, Frequency::Monthly, &month).await?;
-            tracing::info!("MonthlyScheduler completed ({month})");
+            let stats = downloader::dump(config, Frequency::Monthly, &month).await?;
+            Ok((format!("MonthlyScheduler ({month})"), stats))
         }
         Commands::Download { frequency, date } => {
             tracing::debug!("Manual download: frequency={frequency}, date={date}");
-            downloader::dump(config, frequency, &date).await?;
-            tracing::info!("Download completed ({frequency} {date})");
+            let stats = downloader::dump(config, frequency, &date).await?;
+            Ok((format!("Download ({frequency} {date})"), stats))
         }
         Commands::Backfill { start, end } => {
             tracing::debug!("Backfill: start={start}, end={end}");
-            downloader::backfill(config, &start, &end).await?;
-            tracing::info!("Backfill completed ({start}..{end})");
+            let stats = downloader::backfill(config, &start, &end).await?;
+            Ok((format!("Backfill ({start}..{end})"), stats))
         }
     }
-    Ok(())
 }
 
 #[tokio::main]
@@ -155,20 +153,6 @@ async fn main() -> ExitCode {
         )
     };
 
-    let (notify_layer, notify_handle) = match NotifyLayer::try_new(
-        &config.gotify_url,
-        &config.gotify_token,
-        &config.ntfy_url,
-        &config.ntfy_token,
-    ) {
-        Ok(Some((layer, handle))) => (Some(layer), Some(handle)),
-        Ok(None) => (None, None),
-        Err(e) => {
-            eprintln!("Error initializing notification client: {e:#}");
-            return ExitCode::FAILURE;
-        }
-    };
-
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,binance_klines_downloader=debug"));
 
@@ -176,24 +160,52 @@ async fn main() -> ExitCode {
         .with(env_filter)
         .with(tracing_subscriber::fmt::layer())
         .with(file_layer)
-        .with(notify_layer)
         .init();
 
-    let result = run(&config, cli.command).await;
-    if let Err(e) = &result {
-        tracing::error!("{e:#}");
-    }
+    let exit_code = match run(&config, cli.command).await {
+        Ok((label, stats)) if stats.skipped == 0 => {
+            let msg = format!("{label} completed (saved: {})", stats.saved);
+            tracing::info!("{msg}");
+            notify::send(
+                &config,
+                notify::Level::Info,
+                "[INFO] binance_klines_downloader",
+                &msg,
+            )
+            .await;
+            ExitCode::SUCCESS
+        }
+        Ok((label, stats)) => {
+            let msg = format!(
+                "{label} completed with 404 skips (saved: {}, skipped: {})",
+                stats.saved, stats.skipped
+            );
+            tracing::warn!("{msg}");
+            notify::send(
+                &config,
+                notify::Level::Warn,
+                "[WARN] binance_klines_downloader",
+                &msg,
+            )
+            .await;
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            tracing::error!("{msg}");
+            notify::send(
+                &config,
+                notify::Level::Error,
+                "[ERROR] binance_klines_downloader",
+                &msg,
+            )
+            .await;
+            ExitCode::FAILURE
+        }
+    };
 
-    if let Some(handle) = notify_handle {
-        handle.flush().await;
-    }
     drop(file_guard);
-
-    if result.is_ok() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    exit_code
 }
 
 #[cfg(test)]
