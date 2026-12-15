@@ -13,7 +13,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use config::AppConfig;
-use downloader::{Downloader, Frequency};
+use downloader::Frequency;
 use notify::NotifyLayer;
 
 #[derive(Parser)]
@@ -100,29 +100,28 @@ fn previous_month_utc() -> String {
     previous_month(now.year(), now.month())
 }
 
-async fn run(config: AppConfig, command: Commands) -> Result<()> {
-    let downloader = Downloader::new(config)?;
+async fn run(config: &AppConfig, command: Commands) -> Result<()> {
     match command {
         Commands::DailyScheduler => {
             let date = yesterday_utc();
             tracing::debug!("DailyScheduler: downloading {date}");
-            downloader.dump(Frequency::Daily, &date).await?;
+            downloader::dump(config, Frequency::Daily, &date).await?;
             tracing::info!("DailyScheduler completed ({date})");
         }
         Commands::MonthlyScheduler => {
             let month = previous_month_utc();
             tracing::debug!("MonthlyScheduler: downloading {month}");
-            downloader.dump(Frequency::Monthly, &month).await?;
+            downloader::dump(config, Frequency::Monthly, &month).await?;
             tracing::info!("MonthlyScheduler completed ({month})");
         }
         Commands::Download { frequency, date } => {
             tracing::debug!("Manual download: frequency={frequency}, date={date}");
-            downloader.dump(frequency, &date).await?;
+            downloader::dump(config, frequency, &date).await?;
             tracing::info!("Download completed ({frequency} {date})");
         }
         Commands::Backfill { start, end } => {
             tracing::debug!("Backfill: start={start}, end={end}");
-            downloader.backfill(&start, &end).await?;
+            downloader::backfill(config, &start, &end).await?;
             tracing::info!("Backfill completed ({start}..{end})");
         }
     }
@@ -133,7 +132,7 @@ async fn run(config: AppConfig, command: Commands) -> Result<()> {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    let (config, config_warning) = match AppConfig::load(cli.config.as_deref()) {
+    let config = match AppConfig::load(cli.config.as_deref()) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("Error loading config: {e:#}");
@@ -180,11 +179,7 @@ async fn main() -> ExitCode {
         .with(notify_layer)
         .init();
 
-    if let Some(warning) = config_warning {
-        tracing::warn!("{warning}");
-    }
-
-    let result = run(config, cli.command).await;
+    let result = run(&config, cli.command).await;
     if let Err(e) = &result {
         tracing::error!("{e:#}");
     }

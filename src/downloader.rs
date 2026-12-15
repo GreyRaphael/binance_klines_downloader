@@ -8,7 +8,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{Datelike, Duration as ChronoDuration, NaiveDate};
 use clap::ValueEnum;
-use polars_core::prelude::{Column, DataType, PlSmallStr, Scalar, Schema, SchemaRef, SortMultipleOptions};
+use polars_core::prelude::{
+    Column, DataFrame, DataType, PlSmallStr, Scalar, Schema, SchemaRef, SortMultipleOptions,
+};
 use polars_io::prelude::{CsvReadOptions, IpcCompression, IpcWriter, SerReader, SerWriter};
 use reqwest::Client;
 use tokio::sync::Semaphore;
@@ -16,7 +18,7 @@ use tokio::task::JoinSet;
 
 use crate::config::AppConfig;
 
-const DEFAULT_CONCURRENCY: usize = 16;
+const CONCURRENCY: usize = 16;
 const MAX_ATTEMPTS: u32 = 5;
 const RETRY_DELAY: Duration = Duration::from_secs(180);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -60,21 +62,16 @@ impl fmt::Display for Frequency {
     }
 }
 
-fn kline_schema() -> SchemaRef {
-    static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
-        Arc::new(Schema::from_iter(
-            KLINE_SCHEMA_FIELDS
-                .iter()
-                .map(|(name, dt)| (PlSmallStr::from_static(name), dt.clone())),
-        ))
-    });
-    Arc::clone(&SCHEMA)
+/// Summary counts produced by a download run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadStats {
+    pub saved: usize,
+    pub skipped: usize,
 }
 
-fn kline_projection() -> Arc<Vec<usize>> {
-    // Select columns 0..11, skipping the trailing unused "ignore" column.
-    static PROJECTION: LazyLock<Arc<Vec<usize>>> = LazyLock::new(|| Arc::new((0..11).collect()));
-    Arc::clone(&PROJECTION)
+enum Outcome {
+    Saved,
+    Skipped,
 }
 
 struct DownloadTask {
@@ -105,164 +102,132 @@ impl DownloadTask {
     }
 }
 
-/// Concurrent downloader for Binance USD-M Futures kline archives.
-pub struct Downloader {
-    client: Client,
-    config: AppConfig,
-    concurrency: usize,
+fn kline_schema() -> SchemaRef {
+    static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
+        Arc::new(Schema::from_iter(
+            KLINE_SCHEMA_FIELDS
+                .iter()
+                .map(|(name, dt)| (PlSmallStr::from_static(name), dt.clone())),
+        ))
+    });
+    Arc::clone(&SCHEMA)
 }
 
-impl Downloader {
-    /// Build a downloader reusing a single HTTP client with timeouts and optional proxy.
-    pub fn new(config: AppConfig) -> Result<Self> {
-        let mut builder = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT);
+fn parse_daily_date(date: &str) -> Result<NaiveDate> {
+    let parsed = NaiveDate::parse_from_str(date, "%Y-%m-%d")
+        .with_context(|| format!("Invalid daily date '{date}' (expected YYYY-MM-DD)"))?;
+    anyhow::ensure!(
+        parsed.format("%Y-%m-%d").to_string() == date,
+        "Invalid daily date '{date}' (expected YYYY-MM-DD)"
+    );
+    Ok(parsed)
+}
 
-        if config.proxy.is_empty() {
-            tracing::debug!("No proxy configured");
-        } else {
-            tracing::debug!("Using proxy: {}", config.proxy);
-            builder = builder.proxy(reqwest::Proxy::all(&config.proxy)?);
+fn validate_date(frequency: Frequency, date: &str) -> Result<()> {
+    match frequency {
+        Frequency::Daily => parse_daily_date(date).map(|_| ()),
+        Frequency::Monthly => {
+            let parsed = NaiveDate::parse_from_str(&format!("{date}-01"), "%Y-%m-%d")
+                .with_context(|| format!("Invalid monthly date '{date}' (expected YYYY-MM)"))?;
+            anyhow::ensure!(
+                parsed.format("%Y-%m").to_string() == date,
+                "Invalid monthly date '{date}' (expected YYYY-MM)"
+            );
+            Ok(())
         }
-
-        Ok(Self {
-            client: builder.build()?,
-            config,
-            concurrency: DEFAULT_CONCURRENCY,
-        })
     }
+}
 
-    /// Validate date format matching the requested frequency (`YYYY-MM-DD` or `YYYY-MM`).
-    pub fn validate_date(frequency: Frequency, date: &str) -> Result<()> {
-        match frequency {
-            Frequency::Daily => {
-                let parsed = NaiveDate::parse_from_str(date, "%Y-%m-%d")
-                    .with_context(|| format!("Invalid daily date '{date}' (expected YYYY-MM-DD)"))?;
-                anyhow::ensure!(
-                    parsed.format("%Y-%m-%d").to_string() == date,
-                    "Invalid daily date '{date}' (expected YYYY-MM-DD)"
-                );
-            }
-            Frequency::Monthly => {
-                let parsed = NaiveDate::parse_from_str(&format!("{date}-01"), "%Y-%m-%d")
-                    .with_context(|| format!("Invalid monthly date '{date}' (expected YYYY-MM)"))?;
-                anyhow::ensure!(
-                    parsed.format("%Y-%m").to_string() == date,
-                    "Invalid monthly date '{date}' (expected YYYY-MM)"
-                );
-            }
-        }
-        Ok(())
+/// Download and save kline data for a single date/month across all configured intervals and symbols.
+pub async fn dump(config: &AppConfig, frequency: Frequency, date: &str) -> Result<DownloadStats> {
+    validate_date(frequency, date)?;
+    run_tasks(config, &[(frequency, date.to_string())]).await
+}
+
+/// Backfill historical kline data for an inclusive `[start, end]` date range across all intervals.
+pub async fn backfill(config: &AppConfig, start: &str, end: &str) -> Result<DownloadStats> {
+    let start_date = parse_daily_date(start)?;
+    let end_date = parse_daily_date(end)?;
+    let schedule = generate_tasks(start_date, end_date)?;
+    run_tasks(config, &schedule).await
+}
+
+async fn run_tasks(config: &AppConfig, schedule: &[(Frequency, String)]) -> Result<DownloadStats> {
+    let mut builder = Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT);
+
+    if config.proxy.is_empty() {
+        tracing::debug!("No proxy configured");
+    } else {
+        tracing::debug!("Using proxy: {}", config.proxy);
+        builder = builder.proxy(reqwest::Proxy::all(&config.proxy)?);
     }
+    let client = builder.build()?;
 
-    /// Download and save kline data for a single date/month across all configured intervals and symbols.
-    pub async fn dump(&self, frequency: Frequency, date: &str) -> Result<()> {
-        Self::validate_date(frequency, date)?;
-
-        let mut tasks = Vec::with_capacity(self.config.intervals.len() * self.config.symbols.len());
-        for interval in &self.config.intervals {
-            for symbol in &self.config.symbols {
+    let mut tasks =
+        Vec::with_capacity(config.intervals.len() * config.symbols.len() * schedule.len());
+    for interval in &config.intervals {
+        for symbol in &config.symbols {
+            for (frequency, date) in schedule {
                 tasks.push(DownloadTask {
-                    frequency,
+                    frequency: *frequency,
                     interval: interval.clone(),
                     symbol: symbol.clone(),
-                    date: date.to_string(),
+                    date: date.clone(),
                 });
             }
         }
-
-        tracing::debug!(
-            "Starting {} download for date={date}, intervals={:?}, symbols={:?}",
-            frequency,
-            self.config.intervals,
-            self.config.symbols
-        );
-        self.run_tasks(tasks).await
     }
 
-    /// Backfill historical kline data for an inclusive `[start, end]` date range across all intervals.
-    pub async fn backfill(&self, start: &str, end: &str) -> Result<()> {
-        Self::validate_date(Frequency::Daily, start)?;
-        Self::validate_date(Frequency::Daily, end)?;
-        let start_date = NaiveDate::parse_from_str(start, "%Y-%m-%d")?;
-        let end_date = NaiveDate::parse_from_str(end, "%Y-%m-%d")?;
+    if tasks.is_empty() {
+        return Ok(DownloadStats::default());
+    }
 
-        let schedule = generate_tasks(start_date, end_date)?;
-        let mut tasks = Vec::with_capacity(
-            self.config.intervals.len() * self.config.symbols.len() * schedule.len(),
-        );
-        for interval in &self.config.intervals {
-            for symbol in &self.config.symbols {
-                for (frequency, date) in &schedule {
-                    tasks.push(DownloadTask {
-                        frequency: *frequency,
-                        interval: interval.clone(),
-                        symbol: symbol.clone(),
-                        date: date.clone(),
-                    });
+    let total = tasks.len();
+    let semaphore = Arc::new(Semaphore::new(CONCURRENCY));
+    let output_dir = PathBuf::from(&config.output_dir);
+    let mut join_set = JoinSet::new();
+
+    for task in tasks {
+        let client = client.clone();
+        let sem = Arc::clone(&semaphore);
+        let output_dir = output_dir.clone();
+
+        join_set.spawn(async move {
+            let _permit = sem.acquire().await.expect("semaphore closed unexpectedly");
+            download_one(client, task, output_dir).await
+        });
+    }
+
+    tracing::debug!("Spawned {total} download tasks (max {CONCURRENCY} concurrent)");
+
+    let mut stats = DownloadStats::default();
+    let mut first_error = None;
+    while let Some(result) = join_set.join_next().await {
+        match result {
+            Ok(Ok(Outcome::Saved)) => stats.saved += 1,
+            Ok(Ok(Outcome::Skipped)) => stats.skipped += 1,
+            Ok(Err(e)) => {
+                tracing::error!("Download failed: {e:#}");
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+            Err(e) => {
+                tracing::error!("Task panicked: {e:#}");
+                if first_error.is_none() {
+                    first_error = Some(anyhow::anyhow!("Task panicked: {e:#}"));
                 }
             }
         }
-
-        tracing::debug!(
-            "Generated {} schedule entries ({} total tasks) for intervals={:?}, symbols={:?}",
-            schedule.len(),
-            tasks.len(),
-            self.config.intervals,
-            self.config.symbols
-        );
-        self.run_tasks(tasks).await
     }
 
-    async fn run_tasks(&self, tasks: Vec<DownloadTask>) -> Result<()> {
-        if tasks.is_empty() {
-            return Ok(());
-        }
-
-        let total = tasks.len();
-        let semaphore = Arc::new(Semaphore::new(self.concurrency));
-        let output_dir = PathBuf::from(&self.config.output_dir);
-        let mut join_set = JoinSet::new();
-
-        for task in tasks {
-            let client = self.client.clone();
-            let sem = Arc::clone(&semaphore);
-            let output_dir = output_dir.clone();
-
-            join_set.spawn(async move {
-                let _permit = sem.acquire().await.expect("semaphore closed unexpectedly");
-                download_one(client, task, output_dir).await
-            });
-        }
-
-        tracing::debug!("Spawned {total} download tasks (max {} concurrent)", self.concurrency);
-
-        let mut first_error = None;
-        while let Some(result) = join_set.join_next().await {
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::error!("Download failed: {e:#}");
-                    if first_error.is_none() {
-                        first_error = Some(e);
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("Task panicked: {e:#}");
-                    if first_error.is_none() {
-                        first_error = Some(anyhow::anyhow!("Task panicked: {e:#}"));
-                    }
-                }
-            }
-        }
-
-        if let Some(e) = first_error {
-            return Err(e);
-        }
-
-        Ok(())
+    if let Some(e) = first_error {
+        return Err(e);
     }
+
+    Ok(stats)
 }
 
 /// Delete daily IPC files for a given month after a successful monthly download.
@@ -293,6 +258,27 @@ fn cleanup_daily_files(dir: &Path, symbol: &str, interval: &str, month: &str) {
     }
 }
 
+fn write_ipc_atomic(df: &mut DataFrame, output_path: &Path) -> Result<()> {
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let tmp_path = output_path.with_extension(format!("ipc.tmp.{}", std::process::id()));
+    let mut file = File::create(&tmp_path)?;
+    let res = IpcWriter::new(&mut file)
+        .with_compression(Some(IpcCompression::ZSTD(Default::default())))
+        .finish(df)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&tmp_path, output_path).map_err(Into::into)
+        });
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
 /// Extract zipped CSV, transform columns, and atomically persist as ZSTD-compressed Arrow IPC.
 fn process_and_save_ipc<B: AsRef<[u8]>>(
     zip_bytes: B,
@@ -313,7 +299,8 @@ fn process_and_save_ipc<B: AsRef<[u8]>>(
     let mut df = CsvReadOptions::default()
         .with_has_header(has_header)
         .with_schema(Some(kline_schema()))
-        .with_projection(Some(kline_projection()))
+        // Select columns 0..11, skipping the trailing unused "ignore" column.
+        .with_projection(Some(Arc::new((0..11).collect())))
         .into_reader_with_file_handle(Cursor::new(csv_bytes))
         .finish()?;
 
@@ -325,27 +312,7 @@ fn process_and_save_ipc<B: AsRef<[u8]>>(
     );
     df.with_column(sym)?;
 
-    if let Some(parent) = output_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let tmp_path = output_path.with_extension(format!("ipc.tmp.{}", std::process::id()));
-    let write_res = (|| -> Result<()> {
-        let mut file = File::create(&tmp_path)?;
-        IpcWriter::new(&mut file)
-            .with_compression(Some(IpcCompression::ZSTD(Default::default())))
-            .finish(&mut df)?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Err(e) = fs::rename(&tmp_path, output_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
-
+    write_ipc_atomic(&mut df, output_path)?;
     tracing::debug!("Saved {} ({} rows)", output_path.display(), df.height());
 
     if task.frequency == Frequency::Monthly
@@ -357,66 +324,57 @@ fn process_and_save_ipc<B: AsRef<[u8]>>(
     Ok(())
 }
 
+async fn fetch_zip(
+    client: &Client,
+    url: &str,
+) -> Result<Option<impl AsRef<[u8]> + Send + 'static>> {
+    let resp = client.get(url).send().await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let resp = resp.error_for_status()?;
+    Ok(Some(resp.bytes().await?))
+}
+
 /// Download one archive with retry on network/HTTP/body errors, then convert and save as IPC.
-async fn download_one(client: Client, task: DownloadTask, output_dir: PathBuf) -> Result<()> {
+async fn download_one(client: Client, task: DownloadTask, output_dir: PathBuf) -> Result<Outcome> {
     let url = task.url();
     let output_path = task.output_path(&output_dir);
 
     for attempt in 1..=MAX_ATTEMPTS {
-        match client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(zip_bytes) => {
-                    let symbol = task.symbol.clone();
-                    let interval = task.interval.clone();
-                    let date = task.date.clone();
-                    return tokio::task::spawn_blocking(move || {
-                        process_and_save_ipc(zip_bytes, &task, &output_path)
-                    })
-                    .await
-                    .context("Blocking IPC task panicked")?
-                    .with_context(|| format!("Failed to process {symbol} {interval} {date}"));
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Attempt {attempt}/{MAX_ATTEMPTS}: {} {} {} body read error: {e:#}. Retrying in {}s...",
-                        task.symbol,
-                        task.interval,
-                        task.date,
-                        RETRY_DELAY.as_secs()
-                    );
-                }
-            },
-            Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
+        match fetch_zip(&client, &url).await {
+            Ok(Some(zip_bytes)) => {
+                let symbol = task.symbol.clone();
+                let interval = task.interval.clone();
+                let date = task.date.clone();
+                tokio::task::spawn_blocking(move || {
+                    process_and_save_ipc(zip_bytes, &task, &output_path)
+                })
+                .await
+                .context("Blocking IPC task panicked")?
+                .with_context(|| format!("Failed to process {symbol} {interval} {date}"))?;
+                return Ok(Outcome::Saved);
+            }
+            Ok(None) => {
                 tracing::warn!(
                     "{} {} {}: HTTP 404 — data not available yet, skipping",
                     task.symbol,
                     task.interval,
                     task.date
                 );
-                return Ok(());
-            }
-            Ok(resp) => {
-                tracing::warn!(
-                    "Attempt {attempt}/{MAX_ATTEMPTS}: HTTP {} for {} {} {}. Retrying in {}s...",
-                    resp.status(),
-                    task.symbol,
-                    task.interval,
-                    task.date,
-                    RETRY_DELAY.as_secs()
-                );
+                return Ok(Outcome::Skipped);
             }
             Err(e) => {
                 tracing::warn!(
-                    "Attempt {attempt}/{MAX_ATTEMPTS}: {} {} {} network error: {e:#}. Retrying in {}s...",
+                    "Attempt {attempt}/{MAX_ATTEMPTS}: {} {} {} failed: {e:#}",
                     task.symbol,
                     task.interval,
-                    task.date,
-                    RETRY_DELAY.as_secs()
+                    task.date
                 );
+                if attempt < MAX_ATTEMPTS {
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
             }
-        }
-        if attempt < MAX_ATTEMPTS {
-            tokio::time::sleep(RETRY_DELAY).await;
         }
     }
 
@@ -572,13 +530,13 @@ mod tests {
 
     #[test]
     fn validate_date_enforces_exact_format() {
-        assert!(Downloader::validate_date(Frequency::Daily, "2026-05-26").is_ok());
-        assert!(Downloader::validate_date(Frequency::Daily, "2026-5-26").is_err());
-        assert!(Downloader::validate_date(Frequency::Daily, "2026-05").is_err());
+        assert!(validate_date(Frequency::Daily, "2026-05-26").is_ok());
+        assert!(validate_date(Frequency::Daily, "2026-5-26").is_err());
+        assert!(validate_date(Frequency::Daily, "2026-05").is_err());
 
-        assert!(Downloader::validate_date(Frequency::Monthly, "2026-05").is_ok());
-        assert!(Downloader::validate_date(Frequency::Monthly, "2026-05-01").is_err());
-        assert!(Downloader::validate_date(Frequency::Monthly, "2026-13").is_err());
+        assert!(validate_date(Frequency::Monthly, "2026-05").is_ok());
+        assert!(validate_date(Frequency::Monthly, "2026-05-01").is_err());
+        assert!(validate_date(Frequency::Monthly, "2026-13").is_err());
     }
 
     #[test]

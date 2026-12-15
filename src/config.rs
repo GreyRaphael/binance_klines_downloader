@@ -25,18 +25,14 @@ pub struct AppConfig {
 
 impl AppConfig {
     /// Load configuration from an explicit path or locate `config.toml` automatically.
-    ///
-    /// Returns the parsed config alongside an optional warning message if a fallback file was used.
-    pub fn load(explicit_path: Option<&Path>) -> Result<(Self, Option<String>)> {
-        let (path, warning) = match explicit_path {
-            Some(p) => (p.to_path_buf(), None),
+    pub fn load(explicit_path: Option<&Path>) -> Result<Self> {
+        let path = match explicit_path {
+            Some(p) => p.to_path_buf(),
             None => Self::config_path()?,
         };
         let content = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read {}", path.display()))?;
-        let config: AppConfig = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse {}", path.display()))?;
-        Ok((config, warning))
+        toml::from_str(&content).with_context(|| format!("Failed to parse {}", path.display()))
     }
 
     fn locate(name: &str) -> Option<PathBuf> {
@@ -52,15 +48,19 @@ impl AppConfig {
         p.exists().then_some(p)
     }
 
-    fn config_path() -> Result<(PathBuf, Option<String>)> {
+    fn config_path() -> Result<PathBuf> {
         if let Some(p) = Self::locate("config.toml") {
-            return Ok((p, None));
+            return Ok(p);
         }
         if let Some(p) = Self::locate("config.toml.example") {
-            let warning = "config.toml not found, falling back to config.toml.example — copy it to config.toml and fill in your settings".to_string();
-            return Ok((p, Some(warning)));
+            eprintln!(
+                "WARN: config.toml not found, falling back to config.toml.example — copy it to config.toml and fill in your settings"
+            );
+            return Ok(p);
         }
-        anyhow::bail!("config.toml (or config.toml.example) not found next to executable or in current directory")
+        anyhow::bail!(
+            "config.toml (or config.toml.example) not found next to executable or in current directory"
+        )
     }
 }
 
@@ -90,8 +90,7 @@ symbols = ["BTCUSDT"]
     #[test]
     fn parse_example_config_file() {
         let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml.example");
-        let (cfg, warning) = AppConfig::load(Some(&example)).unwrap();
-        assert!(warning.is_none());
+        let cfg = AppConfig::load(Some(&example)).unwrap();
         assert_ne!(cfg.symbols.len(), 0);
         assert_ne!(cfg.intervals.len(), 0);
     }
