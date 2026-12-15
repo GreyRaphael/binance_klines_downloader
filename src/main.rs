@@ -5,30 +5,16 @@ mod notify;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::{Datelike, Duration, Utc};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use config::AppConfig;
+use downloader::{Downloader, Frequency};
 use notify::NotifyLayer;
-
-#[derive(Debug, Clone, ValueEnum)]
-enum Frequency {
-    Daily,
-    Monthly,
-}
-
-impl std::fmt::Display for Frequency {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Frequency::Daily => write!(f, "daily"),
-            Frequency::Monthly => write!(f, "monthly"),
-        }
-    }
-}
 
 #[derive(Parser)]
 #[command(
@@ -92,59 +78,52 @@ enum Commands {
     },
 }
 
-/// Get yesterday's date string (YYYY-MM-DD) in UTC.
+/// Get yesterday's date string (`YYYY-MM-DD`) in UTC.
 fn yesterday_utc() -> String {
-    (Utc::now() - Duration::days(1)).format("%Y-%m-%d").to_string()
+    (Utc::now() - Duration::days(1))
+        .format("%Y-%m-%d")
+        .to_string()
 }
 
-/// Get previous month string (YYYY-MM) in UTC.
-fn previous_month_utc() -> String {
-    let now = Utc::now();
-    let (y, m) = if now.month() == 1 {
-        (now.year() - 1, 12)
+fn previous_month(year: i32, month: u32) -> String {
+    let (y, m) = if month == 1 {
+        (year - 1, 12)
     } else {
-        (now.year(), now.month() - 1)
+        (year, month - 1)
     };
     format!("{y}-{m:02}")
 }
 
-async fn dump_all(config: &AppConfig, frequency: &str, date: &str) -> Result<()> {
-    for interval in &config.intervals {
-        downloader::dump(config, frequency, interval, date)
-            .await
-            .with_context(|| format!("Error downloading {interval}"))?;
-    }
-    Ok(())
+/// Get previous month string (`YYYY-MM`) in UTC.
+fn previous_month_utc() -> String {
+    let now = Utc::now();
+    previous_month(now.year(), now.month())
 }
 
-async fn run(config: &AppConfig, command: Commands) -> Result<()> {
+async fn run(config: AppConfig, command: Commands) -> Result<()> {
+    let downloader = Downloader::new(config)?;
     match command {
         Commands::DailyScheduler => {
             let date = yesterday_utc();
             tracing::debug!("DailyScheduler: downloading {date}");
-            dump_all(config, "daily", &date).await?;
-            tracing::info!("DailyScheduler completed");
+            downloader.dump(Frequency::Daily, &date).await?;
+            tracing::info!("DailyScheduler completed ({date})");
         }
         Commands::MonthlyScheduler => {
             let month = previous_month_utc();
             tracing::debug!("MonthlyScheduler: downloading {month}");
-            dump_all(config, "monthly", &month).await?;
-            tracing::info!("MonthlyScheduler completed");
+            downloader.dump(Frequency::Monthly, &month).await?;
+            tracing::info!("MonthlyScheduler completed ({month})");
         }
         Commands::Download { frequency, date } => {
-            let freq = frequency.to_string();
-            tracing::debug!("Manual download: frequency={freq}, date={date}");
-            dump_all(config, &freq, &date).await?;
-            tracing::info!("Download completed");
+            tracing::debug!("Manual download: frequency={frequency}, date={date}");
+            downloader.dump(frequency, &date).await?;
+            tracing::info!("Download completed ({frequency} {date})");
         }
         Commands::Backfill { start, end } => {
             tracing::debug!("Backfill: start={start}, end={end}");
-            for interval in &config.intervals {
-                downloader::backfill(config, interval, &start, &end)
-                    .await
-                    .with_context(|| format!("Error backfilling {interval}"))?;
-            }
-            tracing::info!("Backfill completed");
+            downloader.backfill(&start, &end).await?;
+            tracing::info!("Backfill completed ({start}..{end})");
         }
     }
     Ok(())
@@ -205,7 +184,7 @@ async fn main() -> ExitCode {
         tracing::warn!("{warning}");
     }
 
-    let result = run(&config, cli.command).await;
+    let result = run(config, cli.command).await;
     if let Err(e) = &result {
         tracing::error!("{e:#}");
     }
@@ -219,5 +198,17 @@ async fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::previous_month;
+
+    #[test]
+    fn previous_month_handles_january_and_regular_months() {
+        assert_eq!(previous_month(2026, 1), "2025-12");
+        assert_eq!(previous_month(2026, 10), "2026-09");
+        assert_eq!(previous_month(2026, 12), "2026-11");
     }
 }
